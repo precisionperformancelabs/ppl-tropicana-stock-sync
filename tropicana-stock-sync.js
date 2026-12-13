@@ -1,9 +1,4 @@
 "use strict";
-/* PPL TropShip V9. Inventory only. No products, prices, publishing or order writes.
-Start in audit mode (default). Set PPL_TROPSHIP_MODE=sync after reviewing plan.
-A missing SKU is a safety hold, not proof of supplier zero. Automatic holds
-are limited to exclusive Tropicana inventory and a fresh, complete feed.
-/
 const crypto = require('node:crypto');
 const BUILD = 'PPL-STOCK-SYNC-V9-2026-12-13';
 const API = '2026-07';
@@ -31,7 +26,6 @@ return m?decodeXml(m[1]):null;
 function parseFeed(buffer) {
 const xml=String(buffer).replace(/^\uFEFF/,'').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'');
 if (!xml.trim().startsWith('<')) throw Error('FEED_NOT_XML');
-// Preserve V8's ProductCode-to-next-ProductCode segmentation.
 const re=/<ProductCode(?:\s[^>])?>([\s\S]?)</ProductCode\s>/gi;
 const rows=[]; let m;
 while ((m=re.exec(xml))!==null) {
@@ -87,8 +81,6 @@ return groups;
 }
 function desired(supplier,committed) {
 if(!Number.isSafeInteger(supplier)||supplier<0||!Number.isSafeInteger(committed)||committed<0) throw Error('UNSAFE_QUANTITY');
-// Conservative: reserve pending Shopify commitments that may not yet have
-// been deducted by the supplier. Never write committed/on_hand directly.
 return Math.max(0,supplier-committed);
 }
 function plan(variants,parsed) {
@@ -168,8 +160,6 @@ async function apply(t,p){
 let v=await fresh(t,p.v.id);if(!sameTarget(v,p))throw Error('VARIANT_CHANGED');
 let i=v.inventoryItem;const id=i.id;
 if(p.kind==='missing_hold'&&(!i.dropship||i.ownStock||i.syncee||!i.tracked))throw Error('MISSING_HOLD_NO_LONGER_SAFE');
-// Existing stock in another location may represent genuine physical stock or
-// a pending order. Do not delete or migrate it without investigation.
 const other=[[OWN,i.ownStock],[SYN,i.syncee]];
 for(const [loc,level] of other){if(level&&(qty(level)!==0||qty(level,'committed')!==0))throw Error(`OTHER_LOCATION_HAS_STOCK_OR_COMMITMENTS ${loc}`);}
 if(v.inventoryPolicy!=='DENY'){await deny(t,v);v=await verify(t,v.id,x=>sameTarget(x,p)&&x.inventoryPolicy==='DENY');}
@@ -179,15 +169,11 @@ i=v.inventoryItem;
 for(const [loc,level] of [[OWN,i.ownStock],[SYN,i.syncee]]){
 if(level){if(qty(level)!==0||qty(level,'committed')!==0)throw Error('OTHER_LOCATION_CHANGED');await deactivate(t,id,loc);}
 }
-// Use a fresh compare quantity. Do not retry a rejected compare or ambiguous
-// write by overwriting a newer customer/order change. Next run reconciles it.
 v=await fresh(t,v.id);if(!sameTarget(v,p)||!v.inventoryItem.tracked||v.inventoryPolicy!=='DENY'||v.inventoryItem.ownStock||v.inventoryItem.syncee)throw Error('FINAL_PRECONDITIONS_CHANGED');
 const from=qty(v.inventoryItem.dropship), committed=qty(v.inventoryItem.dropship,'committed');
 if(!Number.isSafeInteger(from)||!Number.isSafeInteger(committed)||committed<0)throw Error('UNSAFE_FRESH_STOCK');
 const wanted=p.kind==='missing_hold'?0:desired(p.supplier,committed);
 await setAvailable(t,id,from,wanted);
-// Read-back can lag. Retry reads, not writes. If an order is placed in the
-// meantime the next sync will reconcile; a failure is not called success.
 await verify(t,v.id,x=>sameTarget(x,p)&&x.inventoryPolicy==='DENY'&&x.inventoryItem.tracked&&!x.inventoryItem.ownStock&&!x.inventoryItem.syncee&&qty(x.inventoryItem.dropship)===wanted);
 console.log(`VERIFIED sku=${p.sku} kind=${p.kind} from=${from} to=${wanted} committed_reserved=${committed}`);
 }
@@ -204,7 +190,6 @@ for(const a of p.alerts)console.warn(`REVIEW sku=${a.sku} reason=${a.reason}`);
 for(const x of p.plans)console.log(`PLAN sku=${x.sku} kind=${x.kind} from=${x.current} to=${x.wanted}`);
 for(const sku of TARGET){const vs=all.filter(v=>norm(v.sku)===sku);console.log(`TARGET sku=${sku} supplier=${parsed.feed.has(sku)?parsed.feed.get(sku):parsed.conflicts.has(sku)?'CONFLICT':'MISSING'} shopify=${JSON.stringify(vs.map(v=>({status:v.product.status,available:qty(v.inventoryItem?.dropship),committed:qty(v.inventoryItem?.dropship,'committed'),policy:v.inventoryPolicy})))}`);}
 if(mode==='audit'){console.log('AUDIT_COMPLETE no writes');return;}
-// Prioritise stock reductions and zero holds before stock increases.
 const jobs=[...(allowed?holds:[]),...matched].sort((a,b)=>(a.wanted===0?0:a.current!==null&&a.wanted<a.current?1:2)-(b.wanted===0?0:b.current!==null&&b.wanted<b.current?1:2));
 let verified=0,failed=0;
 for(const x of jobs){
