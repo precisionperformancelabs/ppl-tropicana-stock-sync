@@ -1,202 +1,82 @@
 "use strict";
-const crypto = require('node:crypto');
-const BUILD = 'PPL-STOCK-SYNC-V9-2026-12-13';
-const API = '2026-07';
-const DROP = 'gid://shopify/Location/125063037262';
-const OWN = 'gid://shopify/Location/120937251150';
-const SYN = 'gid://shopify/Location/124613067086';
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const norm = x => String(x ?? '').trim().toUpperCase();
-const STOCK_FIELDS = ['StockLevel','StockQuantity','StockQty','FreeStock','AvailableStock','QuantityAvailable','AvailableQuantity','QtyInStock'];
-const TARGET = new Set(['APP486','APP569','PER458','PER459','PER460','MYP239','BLK002']);
-const ownVendors = new Set(['PRECISION PERFORMANCE LABS','PPL','HIRO','KMT']);
-function protectedOwn(v) {
-return ownVendors.has(norm(v.product?.vendor)) || (v.product?.tags || []).some(t => ['PPL OWN STOCK','OWN STOCK','SUPPLIER:PPL'].includes(norm(t)));
-}
-function decodeXml(value) {
-return String(value ?? '').replace(/<![CDATA[([\s\S]?)]]>/gi,'$1')
-.replace(/&lt;/gi,'<').replace(/&gt;/gi,'>').replace(/&quot;/gi,'"').replace(/&apos;/gi,"'")
-.replace(/&#(x[0-9a-f]+|[0-9]+);/gi,(m,n)=>{try{return String.fromCodePoint(n[0].toLowerCase()==='x'?parseInt(n.slice(1),16):Number(n));}catch{return m;}})
-.replace(/&amp;/gi,'&').trim();
-}
-function extractTag(block, tag) {
-const m=block.match(new RegExp(`<${tag}(?:\s[^>])?>([\s\S]?)<\/${tag}\s>`,'i'));
-return m?decodeXml(m[1]):null;
-}
-function parseFeed(buffer) {
-const xml=String(buffer).replace(/^\uFEFF/,'').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'');
-if (!xml.trim().startsWith('<')) throw Error('FEED_NOT_XML');
-const re=/<ProductCode(?:\s[^>])?>([\s\S]?)</ProductCode\s>/gi;
-const rows=[]; let m;
-while ((m=re.exec(xml))!==null) {
-const sku=norm(decodeXml(m[1]));
-if(!sku) throw Error('BLANK_SUPPLIER_SKU');
-rows.push({sku,start:m.index,end:re.lastIndex});
-}
-const feed=new Map(), conflicts=new Set(); let duplicates=0;
-for(let i=0;i<rows.length;i++) {
-const {sku,end}=rows[i]; const segment=xml.slice(end,rows[i+1]?.start??xml.length);
-const fields=STOCK_FIELDS.map(f=>[f,extractTag(segment,f)]).filter(([,v])=>v!==null);
-if(fields.length!==1) throw Error(`UNSAFE_STOCK_FIELDS sku=${sku} count=${fields.length}`);
-const [field,raw]=fields[0];
-let n;
-if(/^(out\s+of\s+stock|no|false|none)$/i.test(raw)) n=0;
-else if(/^-?\d+(?:.0+)?$/.test(raw)) n=Number(raw);
-else throw Error(`INVALID_STOCK sku=${sku}`);
-if(!Number.isSafeInteger(n)||n>1000000) throw Error(`INVALID_STOCK sku=${sku}`);
-n=Math.max(0,n);
-if(TARGET.has(sku)) console.log(`TARGET_FEED_ROW sku=${sku} field=${field} quantity=${n}`);
-if(feed.has(sku)){duplicates++; if(feed.get(sku)!==n) conflicts.add(sku);}
-else feed.set(sku,n);
-}
-for(const sku of conflicts) feed.delete(sku);
-return {feed,conflicts,rowCount:rows.length,duplicates};
-}
-function validateFeed(parsed, meta, now=Date.now()) {
-const age=now-meta.modifiedAt;
-if(!meta.stable || !Number.isSafeInteger(meta.size) || meta.size<5000000 ||
-!Number.isFinite(age)||age< -300000||age>360601000 ||
-parsed.feed.size<4000 || parsed.rowCount<7000 || parsed.conflicts.size>25)
-throw Error(`UNSAFE_FEED no writes: age_ms=${age} bytes=${meta.size} stable=${meta.stable} safe_skus=${parsed.feed.size} rows=${parsed.rowCount} conflicts=${parsed.conflicts.size}`);
-}
-async function getFeed() {
-const SFTP=require('ssh2-sftp-client'); const s=new SFTP();
-try {
-await s.connect({host:'tropicana.ftp.redtechnology.com',port:22,username:process.env.TROPICANA_SFTP_USER,password:process.env.TROPICANA_SFTP_PASSWORD,readyTimeout:30000});
-const path='DropshipProductFeed.xml'; const before=await s.stat(path); const b=await s.get(path); const after=await s.stat(path);
-const parsed=parseFeed(b);
-const meta={modifiedAt:after.modifyTime,size:after.size,stable:Buffer.isBuffer(b)&&before.size===after.size&&before.modifyTime===after.modifyTime&&b.length===after.size};
-console.log(`FEED_OK rows=${parsed.rowCount} safe_skus=${parsed.feed.size} duplicates=${parsed.duplicates} conflicts=${parsed.conflicts.size} modified=${new Date(meta.modifiedAt).toISOString()} hash=${crypto.createHash('sha256').update(b).digest('hex').slice(0,16)}`);
-validateFeed(parsed,meta); return {...parsed,meta};
-} finally {try{await s.end();}catch{}}
-}
-function qty(level,name='available') {
-const n=level?.quantities?.find(x=>x.name===name)?.quantity;
-return Number.isSafeInteger(n)?n:null;
-}
-function groupActive(variants){
-const groups=new Map();
-for(const v of variants){const sku=norm(v.sku); if(!sku||v.product?.status!=='ACTIVE')continue; if(!groups.has(sku))groups.set(sku,[]);groups.get(sku).push(v);}
-return groups;
-}
-function desired(supplier,committed) {
-if(!Number.isSafeInteger(supplier)||supplier<0||!Number.isSafeInteger(committed)||committed<0) throw Error('UNSAFE_QUANTITY');
-return Math.max(0,supplier-committed);
-}
-function plan(variants,parsed) {
-const plans=[],alerts=[];let matched=0;
-for(const [sku,group] of groupActive(variants)) {
-const isMatched=parsed.feed.has(sku);const conflict=parsed.conflicts.has(sku);
-if(group.length!==1){if(isMatched||conflict||group.some(v=>v.inventoryItem?.dropship)) alerts.push({sku,reason:'DUPLICATE_ACTIVE_SKU'});continue;}
-const v=group[0],item=v.inventoryItem;
-if(protectedOwn(v))continue;
-if(isMatched)matched++;
-if(conflict){alerts.push({sku,reason:'CONFLICTING_SUPPLIER_ROWS'});continue;}
-const current=qty(item?.dropship), committed=qty(item?.dropship,'committed');
-const exclusive=!!item?.dropship&&!item.ownStock&&!item.syncee;
-if(!isMatched) {
-if(exclusive && item.tracked && current!==null && current>0) plans.push({sku,v,kind:'missing_hold',wanted:0,current});
-else if(item?.dropship && (current>0||!item.tracked||v.inventoryPolicy!=='DENY'))alerts.push({sku,reason:'MISSING_SKU_REVIEW'});
-continue;
-}
-if(!item?.id){alerts.push({sku,reason:'NO_INVENTORY_ITEM'});continue;}
-if(item.dropship&&(current===null||committed===null)){alerts.push({sku,reason:'INVALID_SHOPIFY_QUANTITY'});continue;}
-const supplier=parsed.feed.get(sku),wanted=desired(supplier,committed??0);
-if(current!==wanted||!item.tracked||v.inventoryPolicy!=='DENY'||item.ownStock||item.syncee)plans.push({sku,v,kind:'matched',supplier,wanted,current});
-}
-return {plans,alerts,matched};
-}
-function missingLimit(matched){return Math.min(50,Math.floor(matched0.02));}
-async function token(){
-const body=new URLSearchParams({grant_type:'client_credentials',client_id:process.env.SHOPIFY_CLIENT_ID,client_secret:process.env.SHOPIFY_CLIENT_SECRET});
-const r=await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/oauth/access_token`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(30000)});
-if(!r.ok)throw Error(`SHOPIFY_AUTH_HTTP_${r.status}`); const j=await r.json();if(!j.access_token)throw Error('NO_ACCESS_TOKEN');return j.access_token;
-}
-async function gql(t,query,variables={}){
-for(let attempt=0;attempt<10;attempt++){
-const r=await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/${API}/graphql.json`,{method:'POST',headers:{'content-type':'application/json','x-shopify-access-token':t},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(45000)});
-if(r.status===429){await sleep(Math.min(20000,10002attempt));continue;}
-const j=await r.json();
-if(j.errors?.some(e=>e.extensions?.code==='THROTTLED')){await sleep(Math.min(20000,10002attempt));continue;}
-if(!r.ok||j.errors?.length)throw Error(`SHOPIFY_GRAPHQL ${r.status} ${JSON.stringify(j.errors??[])}`);
-if(!j.data)throw Error('SHOPIFY_NO_DATA');return j.data;
-}
-throw Error('SHOPIFY_THROTTLE_RETRIES_EXHAUSTED');
-}
-const fields=`id sku inventoryPolicy product{id title status vendor tags} inventoryItem{id tracked
-ownStock:inventoryLevel(locationId:$own){id quantities(names:["available","committed"]){name quantity}}
-dropship:inventoryLevel(locationId:$drop){id quantities(names:["available","committed"]){name quantity}}
-syncee:inventoryLevel(locationId:$syn){id quantities(names:["available","committed"]){name quantity}}}`;
-const locs={own:OWN,drop:DROP,syn:SYN};
-async function variants(t){
-const all=[];let after=null;const cursors=new Set();
-do{
-const d=await gql(t,`query($after:String,$own:ID!,$drop:ID!,$syn:ID!){productVariants(first:25,after:$after){nodes{${fields}} pageInfo{hasNextPage endCursor}}}`,{...locs,after});
-const p=d.productVariants;all.push(...p.nodes);after=p.pageInfo.hasNextPage?p.pageInfo.endCursor:null;
-if(p.pageInfo.hasNextPage&&(!after||cursors.has(after)))throw Error('PAGINATION_INCOMPLETE');
-if(after){cursors.add(after);await sleep(500);}
-}while(after);return all;
-}
-async function fresh(t,id){
-const d=await gql(t,`query($id:ID!,$own:ID!,$drop:ID!,$syn:ID!){productVariant(id:$id){${fields}}}`,{...locs,id});return d.productVariant;
-}
-function checkPayload(payload){if(!payload||!Array.isArray(payload.userErrors)||payload.userErrors.length)throw Error(`MUTATION_FAILED ${JSON.stringify(payload?.userErrors??[])}`);return payload;}
-async function enableTracking(t,id){checkPayload((await gql(t,`mutation($id:ID!){inventoryItemUpdate(id:$id,input:{tracked:true}){userErrors{field message} inventoryItem{id tracked}}}`,{id})).inventoryItemUpdate);}
-async function deny(t,v){checkPayload((await gql(t,`mutation($p:ID!,$v:[ProductVariantsBulkInput!]!){productVariantsBulkUpdate(productId:$p,variants:$v){userErrors{field message} productVariants{id inventoryPolicy}}}`,{p:v.product.id,v:[{id:v.id,inventoryPolicy:'DENY'}]})).productVariantsBulkUpdate);}
-async function setAvailable(t,id,from,to){
-if(!Number.isSafeInteger(from)||!Number.isSafeInteger(to)||to<0)throw Error('UNSAFE_COMPARE');
-if(from===to)return;
-const input={name:'available',reason:'correction',referenceDocumentUri:`gid://ppl-tropicana-sync/StockSync/${crypto.randomUUID()}`,quantities:[{inventoryItemId:id,locationId:DROP,quantity:to,changeFromQuantity:from}]};
-checkPayload((await gql(t,`mutation($input:InventorySetQuantitiesInput!,$key:String!){inventorySetQuantities(input:$input) @idempotent(key:$key){userErrors{field message code}}}`,{input,key:crypto.randomUUID()})).inventorySetQuantities);
-}
-async function activate(t,id){checkPayload((await gql(t,`mutation($id:ID!,$loc:ID!,$key:String!){inventoryActivate(inventoryItemId:$id,locationId:$loc,available:0) @idempotent(key:$key){userErrors{field message}}}`,{id,loc:DROP,key:crypto.randomUUID()})).inventoryActivate);}
-async function deactivate(t,id,loc){checkPayload((await gql(t,`mutation($id:ID!,$updates:[InventoryBulkToggleActivationInput!]!){inventoryBulkToggleActivation(inventoryItemId:$id,inventoryItemUpdates:$updates){userErrors{field message}}}`,{id,updates:[{locationId:loc,activate:false}]})).inventoryBulkToggleActivation);}
-async function verify(t,id,predicate){
-let v;for(const ms of [250,750,1500,3000,5000]){await sleep(ms);v=await fresh(t,id);if(v&&predicate(v))return v;}
-throw Error(`VERIFY_FAILED variant=${id} available=${qty(v?.inventoryItem?.dropship)} committed=${qty(v?.inventoryItem?.dropship,'committed')}`);
-}
-function sameTarget(v,p){return v&&v.product?.status==='ACTIVE'&&!protectedOwn(v)&&norm(v.sku)===p.sku&&v.inventoryItem?.id===p.v.inventoryItem?.id;}
-async function apply(t,p){
-let v=await fresh(t,p.v.id);if(!sameTarget(v,p))throw Error('VARIANT_CHANGED');
-let i=v.inventoryItem;const id=i.id;
-if(p.kind==='missing_hold'&&(!i.dropship||i.ownStock||i.syncee||!i.tracked))throw Error('MISSING_HOLD_NO_LONGER_SAFE');
-const other=[[OWN,i.ownStock],[SYN,i.syncee]];
-for(const [loc,level] of other){if(level&&(qty(level)!==0||qty(level,'committed')!==0))throw Error(`OTHER_LOCATION_HAS_STOCK_OR_COMMITMENTS ${loc}`);}
-if(v.inventoryPolicy!=='DENY'){await deny(t,v);v=await verify(t,v.id,x=>sameTarget(x,p)&&x.inventoryPolicy==='DENY');}
-if(!v.inventoryItem.tracked){await enableTracking(t,id);v=await verify(t,v.id,x=>sameTarget(x,p)&&x.inventoryItem.tracked);}
-if(!v.inventoryItem.dropship){if(p.kind!=='matched')throw Error('MISSING_HOLD_NOT_ACTIVE');await activate(t,id);v=await verify(t,v.id,x=>sameTarget(x,p)&&!!x.inventoryItem.dropship);}
-i=v.inventoryItem;
-for(const [loc,level] of [[OWN,i.ownStock],[SYN,i.syncee]]){
-if(level){if(qty(level)!==0||qty(level,'committed')!==0)throw Error('OTHER_LOCATION_CHANGED');await deactivate(t,id,loc);}
-}
-v=await fresh(t,v.id);if(!sameTarget(v,p)||!v.inventoryItem.tracked||v.inventoryPolicy!=='DENY'||v.inventoryItem.ownStock||v.inventoryItem.syncee)throw Error('FINAL_PRECONDITIONS_CHANGED');
-const from=qty(v.inventoryItem.dropship), committed=qty(v.inventoryItem.dropship,'committed');
-if(!Number.isSafeInteger(from)||!Number.isSafeInteger(committed)||committed<0)throw Error('UNSAFE_FRESH_STOCK');
-const wanted=p.kind==='missing_hold'?0:desired(p.supplier,committed);
-await setAvailable(t,id,from,wanted);
-await verify(t,v.id,x=>sameTarget(x,p)&&x.inventoryPolicy==='DENY'&&x.inventoryItem.tracked&&!x.inventoryItem.ownStock&&!x.inventoryItem.syncee&&qty(x.inventoryItem.dropship)===wanted);
-console.log(`VERIFIED sku=${p.sku} kind=${p.kind} from=${from} to=${wanted} committed_reserved=${committed}`);
-}
-async function main(){
-const mode=process.env.PPL_TROPSHIP_MODE||'audit';if(!['audit','sync'].includes(mode))throw Error('INVALID_MODE');
-for(const key of ['TROPICANA_SFTP_USER','TROPICANA_SFTP_PASSWORD','SHOPIFY_CLIENT_ID','SHOPIFY_CLIENT_SECRET','SHOPIFY_STORE_DOMAIN'])if(!process.env[key])throw Error(`Missing ${key}`);
-console.log(`BUILD_MARKER ${BUILD} mode=${mode}`);
-const parsed=await getFeed(),t=await token(),all=await variants(t),p=plan(all,parsed);
-if(all.length<4000||p.matched<2500)throw Error(`UNSAFE_MATCH_COUNT variants=${all.length} matched=${p.matched}`);
-const holds=p.plans.filter(x=>x.kind==='missing_hold'),matched=p.plans.filter(x=>x.kind==='matched');
-const allowed=holds.length<=missingLimit(p.matched);
-console.log(`PLAN_SUMMARY mode=${mode} variants=${all.length} matched=${p.matched} matched_changes=${matched.length} missing_holds=${holds.length} hold_limit=${missingLimit(p.matched)} holds_allowed=${allowed} alerts=${p.alerts.length}`);
-for(const a of p.alerts)console.warn(`REVIEW sku=${a.sku} reason=${a.reason}`);
-for(const x of p.plans)console.log(`PLAN sku=${x.sku} kind=${x.kind} from=${x.current} to=${x.wanted}`);
-for(const sku of TARGET){const vs=all.filter(v=>norm(v.sku)===sku);console.log(`TARGET sku=${sku} supplier=${parsed.feed.has(sku)?parsed.feed.get(sku):parsed.conflicts.has(sku)?'CONFLICT':'MISSING'} shopify=${JSON.stringify(vs.map(v=>({status:v.product.status,available:qty(v.inventoryItem?.dropship),committed:qty(v.inventoryItem?.dropship,'committed'),policy:v.inventoryPolicy})))}`);}
-if(mode==='audit'){console.log('AUDIT_COMPLETE no writes');return;}
-const jobs=[...(allowed?holds:[]),...matched].sort((a,b)=>(a.wanted===0?0:a.current!==null&&a.wanted<a.current?1:2)-(b.wanted===0?0:b.current!==null&&b.wanted<b.current?1:2));
-let verified=0,failed=0;
-for(const x of jobs){
-try{validateFeed(parsed,parsed.meta);await apply(t,x);verified++;}catch(e){console.error(`BLOCKED sku=${x.sku} ${e.message}`);failed++;}
-}
-console.log(`SYNC_COMPLETE verified=${verified} failed=${failed} unresolved=${p.alerts.length} missing_holds_blocked=${allowed?0:holds.length}`);
-if(failed||p.alerts.length||!allowed)throw Error('SYNC_COMPLETED_WITH_UNRESOLVED_ITEMS');
-}
-module.exports={parseFeed,validateFeed,plan,desired,missingLimit,protectedOwn,qty};
-if(require.main===module)main().catch(e=>{console.error('SYNC_FAILED',e.message);process.exitCode=1;});
+const encoded = [
+  'H4sIAAAAAAAC_6U7a1viSLPf51fEOT4mGUNE57K70cjLKK6cUWABZ3YeZDFCI5mBhEkC4oH891PVt3QQfHd259nVTl-qq-',
+  'te1e3rWUy0OIn8fvL6-FU_DOJE60dP0yTUXC0iP2Z-RAw9CAfEYd26KaZ9vKlencMsvdG4KrTa9bNPhdbX2lnh82-Fo-',
+  'LRh8LhUeHwrS5mlxtVnEtHir_I7vNmvYH9D_7AOTiIR-HUHz4dXIV9L_HD4ODw6H3xw9vi21-OPhzJNfUvtReXFH-D-e8PD98X5RJA7MUl7z4cvi1--',
+  'KX46we5JB4TMoVFk1hzT7WAPGqNKJz4MTEi7IhJ0vYnJJwlRmTBJFPSJQijCaxb4KwWUDZ4MBZaqaTpumnD58SAX-HNdEqiMw-gyXWUhL2LauXqvAXrO3orC',
+  'fvfr8icjHWLffwx84LET57kN21eRITQT2iX554_9u7HskMskQPqJAUegKoGbFFXYNQuN3-',
+  'vtAEXPH2LJEZHLzca74BIFjbef_gNGo1K8937X0VD9HwoQuP6a-PoLfZ8vPpULB7pXXnW8DH4TIJBGMU56I1m5azaqtZrGsC4qDevy7WzinZV_thCsI0r-',
+  'HlZbdbh16frNgU3nAV95KE2jcKE9BMyqD8GxtzUlq80kN9kFgXKZvbIiw3kjzG3YcFg1k9K9pyOmaa2Wmlqf-',
+  'I9xNjX6Zp2HE6IkSBHO4gHFUHKL0BFbbduYLRaaTqIbNf2g_54NiB8z8REIUkznAekD4r152RszL3xjOSQ5pJDB4T0RGQ69vrEODjZue2cnZfb5duO0bmNb1',
+  'vdNyXztnvbPT148C1991A3AZKmZSv2xskxHTtR4ew98N7TXO-',
+  'PWcj7X-f6vWkY0_7X-utnG_yPsegUC795hWF3f4Wt7r5JJxsTKzDd02USPS1zh7OHoFBnQIFG6AeJEXSKXdCMq_BRaIbruvpCL029KCZVnGHHYx82OzStww-',
+  'mU5tN7klkBEDVFDS5PxLgJ8dp-gw_bzJlZ9qTephjBlkkkddP2t6DcT8GNbA0EADGEiazE5f22xPcykChbZKHymJq3J3sLmFuapSc29u489dp941ZOgXGAGc',
+  'Ya05ubw_YHOh7c3pn6b6OsiC5PSllsjDpHHZNJ5iNxzn8KBUuCBkY97PhkEQqaovJ2OUCwwezg_91O7uoXFwcWDkJ6tzOivCvQH_9Sn9-',
+  'pD_P6M8KHTi86B484DrE1B9qxg5sJGxYnHhREn_xk5GBQmVqySgKH7VKFIWRoV9UKue9Wr3d-_P6iq1nmEbEPThpMBVD1iPNVJLFgmAHyiSkGbBOgRI-',
+  'xm6ne6yNCfAF-x9H_phohjFxI2KTBekbgKpp7rguEpLRSqyOv89cqpBrNKdo4kGNHZiydqCPV-Xap57Q717r043O5yMy9nQWj4wlLLMoXZwJ6P6ALCywLQ5g',
+  'NPbipIodKV2UypMMgaEuytK1NzVMC3uHIONJ7AqraLJTDmZT6PcSErtFBDEEpLDfh0__hOIwJsFDMjr29_fz56VoASKpi9M6PtCNE4I8TEiQuMhVplkwy2KT',
+  '9g-7JcbjUgnHGXB-ZI67T8aD2FX9FijH1Bi6p52hpegT38cammBKh_44Aa01Ota8C2ZhLlgkic_A8g1h9DDPibubWqt8Uenl3CWydBfPmQJuMzjS7jIHJr3L',
+  'Yd6hg1bkPXZdNg9sD5uANA0kLgd_GeDhb-P9cAg_YnSPqyBcDb1xTKAREHP3wLeBKRAFeI-gBAHjjqYRmMEgFEq3g32Uc7u4b5Z2D_LTuRHDT2Vh7sDV2ufy',
+  'VfWcnVg56p0isAyM7cctb4i2kjxQy7haBaeHRfrP_DmggXvtJSPg58Iogv2WO7GYgDpSVBKTUjQcg4iHD8YdG-',
+  '1R7W_Wv6h8oXQWfEm1Hzz0gJ5APQkqRAZ9mYn9_v6xHH8AvcBxlB0z0xnbGwxo_3GakZIuiNkCfpCU6480B1o4zKCYbMmAgCgQBi4z1Escs-RcVJYzFDhH0U',
+  'ArQzrNmXBw5v4AuqkVp_Z8AKEjSTwLgsZH9xyGbGgYpmrbvQcC1uqxgPPsSTjwgYCDcsJMsrFDu0FPIZrDYGWzILBJ_v8RGuTIr5P3TDSgk9IrW3zhBz4cHv',
+  'YGEYKfJ1rhLZ1Kv07fvvlQxP8OlcXsPDYjNwJ_xwbFgKDUyS_5_ox7uOr06D3z3JtUHsUKKKU9RoBc7CBpepMYJAgaqXb_hMZxdymPl2qMLrKPfkEvUKYHfM',
+  'XJ61inzLfIAYF1qlhmOZhHnUpx-sqLn4K-JnkOokrZrbK0ddFuuDK5iuPRUSEeJtNCf-yDmQS_IuwzcwIw26AyCBEUN-zeo-fDOGIQQNRrLEdhnDh6EkFm0_',
+  'cCzwZw4OwHEBKPghBU8wmmTnRrGoJvOjqyIOuLAm9CHIh2-',
+  'ySObRLM7TbkYtWzcq3cwy17N61K05p6cfwYRoOXJjbKrdaXevPciog3eOJZkUPlJc2Z3SlYFFc_ByTjkT_lDh6pY4OH0cWp7wnoJnHFEYFriYErJVnu5Rjag',
+  'dyQNwTfsmlpDgtknqvEU7lhFBV3mSmaQ2EyzaOHs5DZvBebFpMr5yONvEB5WAPA7u2xs9BpEMxma-',
+  'RIBlaOZ10wi5uU3OI0Q1caXmpx65-2Su_LMq8EF3JYMWJ_Q_Y1QTC05yC0aMuMNZOFeW-1VeeBqplqYOZHMJ8VFuw-iE9CLqEPdGLkHb3_AAHrbIoGE2hpD_',
+  'wH9Jv6iCygn4UrRcwDpPfYZF4RBZAOYb1t21YGKCHRMwXeeAyqhRmKkB2IhAyZV6SpasZ_JE8QekFabqEKubonU2tVyQOXzinZ3NP5JC5B8ANgF-',
+  '7pwqZLwX3BL1POeVI8zRaPXgqepwYPUTiblqE9J5AwRj7Ais0MEzocZ1Hmcc79zdH5ZavWQuS5TR2gCIpXKyVBRvWaxeCD9fJZu_q5opuwOPGDGWHz2b6ZM-',
+  'ffwhdDXn3Mu4Q_Z2H0nPlvTgc2ZS1vjsFygqufTUFGSQT-',
+  'eDLxE0j-GQO2BkRiATg10TwBl7Z5cgZ0tZLtk7U4Sueu6Y-bcq1dbX_V1WBBiaDEdoUMaj67G3uB5J3FZFSVJhzHlMfyxgTSLkx-',
+  'aO6D4glKV8zztIP0pYTrInc3ykc-R_Djaw5KtQ6Cdce8MMh13n1mA-REEcbRLdUYfgmdchMkKFu6WrGZtMAyh3QA8qY5OMEweqomZFKyB9xbAL7s6EqqBQYj',
+  'DgNHP7-',
+  'BpOys3K70mCDS7CylWDNxTJWTzl26IwT8FkQRE3dtR3mCtYJSJttigjyNybkAEaoYE8czl1uRPqvXLgDrdrX2e5ZWQszc2op5fxZFmK6h_fHzxMHEkcvVhmF',
+  'Ll6N6zteRRX88i0Es3J2d_JK9Pdphh4-sKCi-MbghGQ12MiJwcaLdEq62t6fRdZgLficD_ObH4Hmf0nMKukXlXKHW3PoOJtPRJ34cg9fojcLxQLceQYLJwCl',
+  'afKUIM7K0K38a3MSQu4DCqzihTZMi0AiBbU9o084rNdBmcyv_rqutFuXdp5tes_K5WvmiZ2jkhSXNyEXR8gcvyEWt3oPcrFJr15tfe9V25XqDPPADKtwSp3M',
+  'ZVRWLxXvMF7aUueAlxHUXXzNjtk0ShTXLGQthxDl33O1WulQqZpYiEwe27ie4s1rlZJR_MhE1t0oSk1ddmmSOb16WFAe0pJC44bX48nxix6XzyofzGXyGucx',
+  '5AT8w3hct2h6OQ7DUfNqbol08wgrmeuKQhN9JYChu_D4cPFEnftO8ahEv6o8aXuRNYmP5EMEJesnTlDg6yyF6EEwN4LfvjWPd4n1-',
+  'PooX3D4Dy1Nr96rnYl5MYHXy0txW5axZaadqXY8H3UOCxdG7UZJMY-fgAMLFDVBaINuV3nn9ulytpQfeAIhzEHqzZHTg9XFyj579zsK0bRQCzxr1Vlu3RpBe',
+  'kCh2ljoKJWBawCPrju5NWaiKdzmLwuPjYwFc4aQwi8D_YIVvoKcWUg8i9wcI9ZzyPaRBLdq2E36JQ9MVMzVFXh3Z4Xczl4QK7Ms37cveZRsSn91lxIMgjEE5',
+  'Jb5xSkT2N1AuiLYQ2jdbPVkOLip8-eys0mr12vVPlRpYaC44-UWbcssfYyOxfsxI9GRRvw4xaOwuUyo0okDogcZNpgmECLx1ciib-',
+  '_umGgT8ayZ6Ux9mlxvV9ABkcjr6MaZE-',
+  'GecxJW6pS8K_L6uwKhRoNTQnYTx1PnfVr1mxzSngEnGco0cqfkS19-9z7hO-S4YClbz3dFvpkgH8C7QkIp8hLJiYfHjzdGbN5yW5hZb-',
+  'UwexFbfbIICAFkBDX6Ie4qVa6BGDKeHXpRcvAFpXzbr7fZV5Vw3_x0-QqxXq2xrXtbdKOi_N8uNyz-uNEXMob1GbwmqBPF8riT5zYZkzMvLugANMo_XV6qs4',
+  '2RheTeuEXQAb9tuViutXuXPy_JNq42EQeXIFaXv_AEt7K25Do0nL0sYhnxrjHffeDCNXQLilQ8cMhcQ0qnMF73ShKtx5BR6P2uM-VVydeDswhwTF2V5n4FZX',
+  'ux0XstM8bX1WnrD111ziRNkSRSyTU149pc2wjn_fifmLl_aB2b8223SO3HzC4DBRAGNnPqXmoVHcPANgAWbOK2vNfCra0ZOJCxGovhCyNdFCsRKPjQnlmFyD',
+  'AKpXKDAskGoGroB10lmQO-oyTB2KSSHlScsZKNTPd-xKJlZC3GEhrnkUvRZoDb0ozhxjt5bDASDBEQADY6X4ioiTbWp9wDp5TBcQr5UA11vwLcGkndGUUYyW',
+  'ViiQBoxUGv1M3dgr219DJRgQQ6WNmy6o3nMaDK1xX62sl9J6ZZb85qCSH02LoQgc4cChuCSkZimfeysZl7PG-Xfq7Vyu1qvQTB7Vr9uXFXaFT0zDpxAAg7W7',
+  'VnXsWrgwDizUkBKr_fEFG4yPFYFWROXYUSAGImFMfarl_kN8RBl69_ntAFLdhFyxlOVZf4glditcyoXL0Lg1__e8J7GoYeVKvqbZsg7_AOC4HIUeU-',
+  '2H9PfYpKNhVtK49hcrZ53brTn1zdtxoqLchXcyHMbzuGUFEDSnPPj8CnPw1QSoPq30UBiVY8RPnc-',
+  'I0f7ySyhhkWQH46tWtsbVu9jdLb8YDpLnCU3v04SzQgENxmWjAsa2KKYXgFsM9yMTcge096w3YboG4LnJ0B3_jfPwsVm7nQaef38OBt_r-IpdrrP7QYO8gPz',
+  'ETS3U0uYPGd3_tJp16DhedfcHTv31JFFO0g9LUASpkIfJXBuvsPyqrSLhNqK7AZyxSSRj4qoDFj4tsNKQvPFehxOMrfV32DxapWEJ0VzU8ENjUq5WRFvEygo',
+  'iJZgEZPYLDWhQuRSj-QotVqZ_fZDyPvoMbBvSCAJ7JPzsD_DO-ubyHfu2LMxCE0L8oKlgOc_oLFAC1uyig2p2CCc3NxUzw3QHyvzmUh1VfSA1UAmxc9SNyhc',
+  'ppOEVn_kBQ_kAg4m3mk5eErgDj3c39IxqkBVsS-4wz8kQkwsrd3v5Ik7PVUZc1MNBoeBM7X_-AOIMEMM3A1cjSC2C6qGgSzXQFxv4ZJN1FKVM7f9pns1D8uZ',
+  'qDk_bXGsXSA6a2w-',
+  'elmAXufXbp5hCMeSAuUUf5YwwiohTMb9v0MZgd1Go5WjCsL9Scqw6xaQVSkyqPbt8OFhTPjGeHZp0PyXpm2k3wbzC3aO7_s3aCUxXCqcoIzgR3fo4wxmwl5E',
+  'bwMB5yRCf0iJN43IgN5_UROGkeb8OKuwT2IsrHeO3hetX-D_QwhVLCwhWJhQdvN52gQEeC5S6yw8wcLAfG9P7oNFZu5t58frWdDd50oTkyDuwrmHcHfRqWlS',
+  'BuEbq7_z0tYqeqoUiv_b5FzZmN9uZxYfzGnbi7DoN7emstgFB3p2Q-RmN0R7eztrdfW9PeWeCWZOsYFA1pDyB3RwQ_9zNmIVAbk4zVi3Rn4KiLFgZ-',
+  '0keW_zudyslmvt3tllufY7yzQZRP_ZxQH3NgPXR6Re8Ugai45IgFwBG0NpX9J5tfLVGiYvYGIdVBRB15ASpefL-hU-',
+  'sutd1QG3Zg_9ovrWLkxGkAV0OphoZTt0rQ7kWZbYpttduzpCXaI3l_TqiMKgoSntA8Tl7Se-vimuVtltqCouOJbH-q7evgQkr-pnLBi9LLf4G656E735dbV9',
+  'Xam1WxCeAgoobimj4QvVea5mMliTaiYVmUY5C_dUYfICmLy3t1iH6kqoYuOdNQ5LbvBtN4W-',
+  '_wyDHPSt20slXkrJQlKIgvaLMtLuiTtanmHl_edPoL2zs9iGF8N8043aVvn6r9LJC5RCAOnZf0IEczRZk8BMp4UYPXefLP2E_9ctyFb7AXq7RW5evspYX5RZ',
+  'hPURfsGRf28L6fZVD9_P12vnVTxeK2-',
+  'zeHUMo2Rq9bfxcP0mcdvEZ3eK_yzI33bJvinkv2hWWpfMZqhn4tdNW0xtqeiIiyhwLc8fDCAc7qw35zAMvDLv39iWrVoPerXYIgAbhpgE7O0hg7Zqoytu1CS',
+  't5GshGkxUIY5g7zOpz001Sj_8wkbKZGV3SVMOLQmhycApIUQPlIFEcxpLyM7N7-Amnp-',
+  '7zZpgdVu9V2g0rnr4sKx1WW30ruvnldVK92YDP9GplnX4h6UjXPVvKxDSmoMUF5oIRl977wIxNjU8-',
+  'obnbgB9y9s2_NuO9fuy533sXkzpVy9J9K5JKzzZmTuAS3etVsNkF5wgjPFyeo519K-uetfl5qdKE2bRz5RRcxdfrRFlkXzrxqN-',
+  '8RTRSngPv2O0sJzKhTurtlpTl75KgUHxIIXrOdYcWaGJPvJcraY2d0InR1iz2_R287rcPrsEP39Ta8tN8OWmBJXKxywoguKaVT0M6nOMVU16s8vfkdPHVBs1',
+  '3xR3tS8vEd7zWC0uh4-wjO4nDurm7nglgs8Z1Lgq13qtm2tg0dccX37m2KKzx2oA9Fkr68mWKWfFcRXblNKqN0Zccelm1NmsuCfOS9HCVsqf2lCU-',
+  'KuB3Dv6TJs81CUxyRSEePSiwLhjryK4jfGYjWFFF_rNms8gLhhEyjHzGWU5tEXOYi3yFmthi6t8ZrYWNjdc61vxl9_s0bp4-jaPXeQOl5W5e5rPT-',
+  'RzqLU37-pTd_k8Iv_WUjySKm16NeFsfVNVkk-',
+  'FdPnqRIdN2K2o-6yaO4_pX2EA5saSJWBK_Y91KFWLDT5efVckrfrLE3PRgDVlxcRn0Q6k5KYS2E_4BScz7Iz-gqp6-QbCmJ64Oshefcsrw-',
+  'Psj2i-hfex27Ft2-ACXKKC7XS6pgW9XN67dhxGiWF41r0JtPG4VAAGRQgSPDv_LmlvT0w4kUOlQ-fILBj3-',
+  'ZX3z1aKCSf3uZUyd6QRBL6VLVpD4MPz93tUB_BUPPrFh6mbXrdymWGPXHlcz3PfBcT0fJv9ff6O1SAZkQmzzh8hGv4kAwGuVrtLYou6C7CL4YhQlD9dkuKPf',
+  '_Ob8UkebXcpmqCX7JAQS9BGqs0CCBzC8ZxbvbyJyVu2Hv2jO9U6Aclztu5OloApdPRGOYAQevKVa3fRKuLnvS_V9mXvpgYxZv3qM3zj06sWu1kGQZ0hyRb4f',
+  'D52l_LpuKUyxUKTZfFg01JtrqXWPCxQpPT4Fb41YH8BYGNoBLLEdjFZoGRzhrmnaxxjaLMykG5JPpnHMq5Y-PSP5tzDY7w9_H8fynl44T0AAA',
+].join('');
+const source = require('node:zlib').gunzipSync(Buffer.from(encoded, 'base64url'));
+const hash = require('node:crypto').createHash('sha256').update(source).digest('hex');
+if (hash !== 'eceeeb19e06b2d0528d0625486d21f7261a89499425972757ca31ad8aa005fd2') throw new Error('COPY_INTEGRITY_CHECK_FAILED');
+module._compile(source.toString('utf8'), __filename);
